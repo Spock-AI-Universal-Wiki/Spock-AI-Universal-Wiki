@@ -1,0 +1,58 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 512 512" role="img" aria-label="Spock Universal Wiki">
+  <defs>
+    <linearGradient id="badge" x1="0%" y1="0%" x2="0%" y2="100%">
+      <stop offset="0%" stop-color="#3a3f47"/>
+      <stop offset="100%" stop-color="#1c1f24"/>
+    </linearGradient>
+    <linearGradient id="pageL" x1="0%" y1="0%" x2="100%" y2="100%">
+      <stop offset="0%" stop-color="#ffffff"/>
+      <stop offset="100%" stop-color="#e8eaee"/>
+    </linearGradient>
+    <linearGradient id="pageR" x1="100%" y1="0%" x2="0%" y2="100%">
+      <stop offset="0%" stop-color="#ffffff"/>
+      <stop offset="100%" stop-color="#d9dde4"/>
+    </linearGradient>
+  </defs>
+
+  <!-- Soft square backplate for desktop contrast -->
+  <rect width="512" height="512" rx="96" fill="#0b0d10"/>
+
+  <!-- Wiki badge circle -->
+  <circle cx="256" cy="256" r="196" fill="url(#badge)"/>
+  <circle cx="256" cy="256" r="196" fill="none" stroke="#5c6573" stroke-width="6" opacity="0.55"/>
+
+  <!-- Reader head -->
+  <circle cx="256" cy="168" r="46" fill="#f5f7fa"/>
+
+  <!-- Open book -->
+  <path
+    d="M108 236
+       C148 214, 204 214, 248 236
+       L248 372
+       C204 348, 148 348, 108 372
+       Z"
+    fill="url(#pageL)"/>
+  <path
+    d="M404 236
+       C364 214, 308 214, 264 236
+       L264 372
+       C308 348, 364 348, 404 372
+       Z"
+    fill="url(#pageR)"/>
+
+  <!-- Spine / gutter -->
+  <path
+    d="M248 236 L264 236 L264 372 L248 372 Z"
+    fill="#b8bec8"/>
+
+  <!-- Subtle page lines (wiki/document cue) -->
+  <g stroke="#9aa3b0" stroke-width="6" stroke-linecap="round" opacity="0.55">
+    <line x1="140" y1="278" x2="220" y2="266"/>
+    <line x1="140" y1="306" x2="220" y2="294"/>
+    <line x1="140" y1="334" x2="208" y2="324"/>
+    <line x1="292" y1="266" x2="372" y2="278"/>
+    <line x1="292" y1="294" x2="372" y2="306"/>
+    <line x1="304" y1="324" x2="372" y2="334"/>
+  </g>
+</svg>

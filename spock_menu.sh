@@ -32,6 +32,21 @@ export PYTHONPATH="$ROOT${PYTHONPATH:+:$PYTHONPATH}"
 BOOTSTRAP="$ROOT/bootstrap.sh"
 VENV_PY="$ROOT/.venv/bin/python"
 
+# NixOS: pip PyQt6 wheels need system libs (libstdc++, glib, zlib, …).
+# nix-ld puts them in NIX_LD_LIBRARY_PATH, but Nix-built Python dlopen()
+# uses LD_LIBRARY_PATH — not NIX_LD_* — so prepend the nix-ld lib dir.
+ensure_nixos_pyqt_libs() {
+  [[ -e /etc/NIXOS ]] || return 0
+  local nix_ld_lib="${NIX_LD_LIBRARY_PATH:-/run/current-system/sw/share/nix-ld/lib}"
+  local first="${nix_ld_lib%%:*}"
+  [[ -d "$first" ]] || return 0
+  case ":${LD_LIBRARY_PATH:-}:" in
+    *":$first:"*) ;;
+    *) export LD_LIBRARY_PATH="${nix_ld_lib}${LD_LIBRARY_PATH:+:$LD_LIBRARY_PATH}" ;;
+  esac
+}
+ensure_nixos_pyqt_libs
+
 c_cyan()  { printf '\033[36m%s\033[0m\n' "$*"; }
 c_green() { printf '\033[32m%s\033[0m\n' "$*"; }
 c_yellow(){ printf '\033[33m%s\033[0m\n' "$*"; }
@@ -49,7 +64,8 @@ venv_python() {
 pyqt6_ready() {
   local py
   py="$(venv_python)" || return 1
-  "$py" -c 'import PyQt6' >/dev/null 2>&1
+  # QtCore loads native .so deps; plain `import PyQt6` can succeed without them.
+  "$py" -c 'from PyQt6.QtCore import QTimer' >/dev/null 2>&1
 }
 
 show_header() {
