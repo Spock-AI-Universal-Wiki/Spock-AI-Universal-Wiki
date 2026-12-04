@@ -52,10 +52,15 @@ _EXTRA_COLUMNS: Dict[str, str] = {
     "forced_count": "INTEGER",
     "unresolved_count": "INTEGER",
     "pack_summary": "TEXT",
+    "out_tokens": "INTEGER",
+    "gen_tps": "REAL",
+    "gen_ms": "INTEGER",
+    "ttft_ms": "INTEGER",
+    "platform": "TEXT",
 }
 
 QUESTION_MAX = 2000
-SUMMARY_MAX = 500
+SUMMARY_MAX = 700
 MODE_LABELS = {"ask": "Ask AI", "deep_dive": "Deep Dive"}
 
 
@@ -116,6 +121,11 @@ def insert_timing(
     max_out: Optional[int] = None,
     pack_summary: Optional[str] = None,
     provider: Optional[str] = None,
+    out_tokens: Optional[int] = None,
+    gen_tps: Optional[float] = None,
+    gen_ms: Optional[int] = None,
+    ttft_ms: Optional[int] = None,
+    platform: Optional[str] = None,
     stage_timings: Optional[Dict[str, Any]] = None,
     filter_info: Optional[Dict[str, Any]] = None,
     meta: Optional[Dict[str, Any]] = None,
@@ -135,6 +145,14 @@ def insert_timing(
         stages.setdefault("llm_ms", llm_ms)
     if total_ms is not None:
         stages.setdefault("total_ms", total_ms)
+    if out_tokens is not None:
+        stages.setdefault("out_tokens", out_tokens)
+    if gen_tps is not None:
+        stages.setdefault("gen_tps", gen_tps)
+    if gen_ms is not None:
+        stages.setdefault("gen_ms", gen_ms)
+    if ttft_ms is not None:
+        stages.setdefault("ttft_ms", ttft_ms)
 
     try:
         path = ensure_timing_schema(db_path)
@@ -148,8 +166,9 @@ def insert_timing(
                     n_ctx, budget, budget_used, budget_used_pct,
                     docs_used, match_count, inventory_shown, forced_count,
                     unresolved_count, max_out, pack_summary,
-                    provider, stage_timings_json, filter_json, meta_json, updated_by
-                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                    provider, out_tokens, gen_tps, gen_ms, ttft_ms, platform,
+                    stage_timings_json, filter_json, meta_json, updated_by
+                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
                 """,
                 (
                     mode_key,
@@ -171,6 +190,11 @@ def insert_timing(
                     max_out,
                     _truncate(pack_summary or "", SUMMARY_MAX) or None,
                     (provider or "")[:200] or None,
+                    int(out_tokens) if out_tokens is not None else None,
+                    float(gen_tps) if gen_tps is not None else None,
+                    int(gen_ms) if gen_ms is not None else None,
+                    int(ttft_ms) if ttft_ms is not None else None,
+                    (platform or "")[:40] or None,
                     _json_dump(stages),
                     _json_dump(filter_info),
                     _json_dump(meta),
@@ -203,7 +227,8 @@ def list_timings(
                    n_ctx, budget, budget_used, budget_used_pct,
                    docs_used, match_count, inventory_shown, forced_count,
                    unresolved_count, max_out, pack_summary,
-                   provider, updated_by
+                   provider, out_tokens, gen_tps, gen_ms, ttft_ms, platform,
+                   updated_by
             FROM ask_timing_history
         """
         if mode_key in ("ask", "deep_dive"):
@@ -238,6 +263,11 @@ def list_timings(
             "max_out",
             "pack_summary",
             "provider",
+            "out_tokens",
+            "gen_tps",
+            "gen_ms",
+            "ttft_ms",
+            "platform",
             "updated_by",
         )
         return [dict(zip(cols, r)) for r in rows]

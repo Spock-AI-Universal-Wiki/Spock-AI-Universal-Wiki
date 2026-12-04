@@ -31,3 +31,7 @@ llmfit
 # Vector search (sqlite-vec extension for fast ANN over document embeddings;
 # WarpCore/search.py falls back to a full scan if this is not installed)
 sqlite-vec>=0.1.6
+
+# Deep Dive pack token counting (GGUF/header-only; avoids slow llama-server
+# POST /tokenize round-trips while keeping model-exact budgets)
+toknroll>=0.4.0

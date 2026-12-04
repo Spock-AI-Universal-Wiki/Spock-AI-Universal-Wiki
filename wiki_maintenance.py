@@ -496,6 +496,7 @@ class ConsoleSettingsEditor(QWidget):
         btns.addWidget(self._make_btn("Set Value…", self._on_set_value))
         btns.addWidget(self._make_btn("Clear to Empty", self._on_clear_value))
         btns.addWidget(self._make_btn("Delete Row…", self._on_delete))
+        btns.addWidget(self._make_btn("Test HF Token", self._on_test_hf_token))
         btns.addStretch()
         btns.addWidget(self._make_btn("Import from JSON…", self._on_import_json))
         btns.addWidget(self._make_btn("Export to JSON…", self._on_export_json))
@@ -663,16 +664,67 @@ class ConsoleSettingsEditor(QWidget):
 
     def _apply_value(self, name: str, text: str):
         try:
+            import sqlite3
+
             import _warpcore_path
 
             _warpcore_path.ensure()
             from WarpCore import settings_store
 
-            settings_store.set(self.db_path, name, text, by="maintenance")
+            value: object = text
+            # Keep bool/int/float rows typed when edited via the text dialog
+            # (e.g. app.ctx.profile_logging_enabled = true).
+            prev = settings_store.get(self.db_path, name, None)
+            vtype = None
+            try:
+                conn = sqlite3.connect(self.db_path)
+                try:
+                    row = conn.execute(
+                        "SELECT Variable_Type FROM Spock_Console WHERE Variable_Name=?",
+                        (name,),
+                    ).fetchone()
+                    vtype = row[0] if row else None
+                finally:
+                    conn.close()
+            except Exception:
+                vtype = None
+            low = (text or "").strip().lower()
+            if vtype == "bool" or isinstance(prev, bool):
+                value = low in ("1", "true", "yes", "on")
+            elif vtype == "int" or isinstance(prev, int):
+                try:
+                    value = int((text or "").strip())
+                except (TypeError, ValueError):
+                    value = text
+            elif vtype == "float" or isinstance(prev, float):
+                try:
+                    value = float((text or "").strip())
+                except (TypeError, ValueError):
+                    value = text
+            settings_store.set(self.db_path, name, value, by="maintenance")
             self.status_label.setText(f"Set {name}")
             self.refresh()
         except Exception as e:
             QMessageBox.critical(self, "Settings", f"Set failed:\n{e}")
+
+    def _on_test_hf_token(self):
+        try:
+            import _warpcore_path
+
+            _warpcore_path.ensure()
+            from WarpCore import settings_store
+
+            result = settings_store.verify_hf_token(db_path=self.db_path)
+        except Exception as e:
+            QMessageBox.critical(self, "Test HF Token", f"Test failed:\n{e}")
+            self.status_label.setText(f"HF token test error: {e}")
+            return
+        msg = str(result.get("message") or "")
+        self.status_label.setText(msg)
+        if result.get("ok"):
+            QMessageBox.information(self, "Test HF Token", msg)
+        else:
+            QMessageBox.warning(self, "Test HF Token", msg)
 
     def _on_delete(self):
         sel = self._selected_row()
@@ -1076,12 +1128,17 @@ class TimingHistoryTab(QWidget):
     COLUMNS = (
         "Time",
         "Category",
+        "OS",
         "Question",
         "Response chars",
+        "Out tok",
+        "tok/s",
         "Total ms",
         "Retrieve",
         "Pack",
         "LLM",
+        "TTFT",
+        "Gen ms",
         "Docs",
         "Inv",
         "Forced",
@@ -1106,7 +1163,10 @@ class TimingHistoryTab(QWidget):
         tip = QLabel(
             "Stage timings for Ask AI and Deep Dive (ask_timing_history). "
             "Wiped by content DB reset; Spock_Console settings are kept. "
-            "Response length is characters (v1)."
+            "tok/s is estimated completion speed (post-TTFT when streamed). "
+            "Use OS column to compare Windows vs Linux. "
+            "Enable app.ctx.profile_logging_enabled for embed/vec/FTS spans "
+            "(JSONL under logs/profile_sessions/; optional gputaskman GPU anchors)."
         )
         tip.setWordWrap(True)
         layout.addWidget(tip)
@@ -1179,15 +1239,25 @@ class TimingHistoryTab(QWidget):
                 budget_cell = str(budget_used)
             else:
                 budget_cell = ""
+            gen_tps = row.get("gen_tps")
+            try:
+                gen_tps_s = f"{float(gen_tps):.1f}" if gen_tps is not None else ""
+            except (TypeError, ValueError):
+                gen_tps_s = str(gen_tps or "")
             values = (
                 ts,
                 mode_label(str(row.get("mode") or "")),
+                str(row.get("platform") or ""),
                 q,
                 str(row.get("response_length") if row.get("response_length") is not None else ""),
+                str(row.get("out_tokens") if row.get("out_tokens") is not None else ""),
+                gen_tps_s,
                 str(row.get("total_ms") if row.get("total_ms") is not None else ""),
                 str(row.get("retrieve_ms") if row.get("retrieve_ms") is not None else ""),
                 str(row.get("pack_ms") if row.get("pack_ms") is not None else ""),
                 str(row.get("llm_ms") if row.get("llm_ms") is not None else ""),
+                str(row.get("ttft_ms") if row.get("ttft_ms") is not None else ""),
+                str(row.get("gen_ms") if row.get("gen_ms") is not None else ""),
                 str(row.get("docs_used") if row.get("docs_used") is not None else ""),
                 str(row.get("inventory_shown") if row.get("inventory_shown") is not None else ""),
                 str(row.get("forced_count") if row.get("forced_count") is not None else ""),

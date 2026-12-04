@@ -390,7 +390,16 @@ def download_pair(
     return embed, chat
 
 
-def resolve_hf_token(explicit: Optional[str] = None) -> Optional[str]:
+def resolve_hf_token(
+    explicit: Optional[str] = None,
+    *,
+    root: Optional[Path] = None,
+) -> Optional[str]:
+    """Resolve a Hugging Face token for Hub downloads.
+
+    Order: explicit CLI / file path → env → ``.HF_TOKEN`` / ``.env`` →
+    ``ship_computer.db`` ``hf.token`` (Maintenance panel / OS keyring).
+    """
     if explicit and explicit.strip():
         p = Path(explicit.strip())
         if p.is_file():
@@ -413,4 +422,24 @@ def resolve_hf_token(explicit: Optional[str] = None) -> Optional[str]:
                         return line
             except OSError:
                 pass
+    # Maintenance panel stores hf.token in ship_computer.db (often via OS keyring).
+    try:
+        if root is not None:
+            db_path = Path(root) / "ship_computer.db"
+        else:
+            try:
+                from spock_shell.paths import SHIP_COMPUTER_DB
+
+                db_path = Path(SHIP_COMPUTER_DB)
+            except ImportError:
+                db_path = Path("ship_computer.db")
+        if db_path.is_file():
+            from WarpCore import secrets as _secrets
+            from WarpCore.settings_store import get_hf_token
+
+            tok = (get_hf_token(str(db_path)) or "").strip()
+            if tok and not _secrets.is_placeholder(tok):
+                return tok
+    except Exception:
+        pass
     return None

@@ -3,8 +3,10 @@
   "source": "spock-default",
   "created_at": "2026-10-27T00:00:00+00:00",
   "filters": {
-    "providers": [],
-    "provider": "",
+    "providers": [
+      "Alibaba"
+    ],
+    "provider": "Alibaba",
     "search": "gemma",
     "min_fit": "marginal",
     "runtime": "llamacpp",

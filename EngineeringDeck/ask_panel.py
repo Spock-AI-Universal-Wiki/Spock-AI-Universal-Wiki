@@ -214,88 +214,140 @@ class _AskWorker(QThread):
                 sources = list((result or {}).get("sources") or [])
                 timing = dict((result or {}).get("stats") or {})
             else:
-                t0 = time.perf_counter()
-                t_ret0 = time.perf_counter()
-                self.status_msg.emit("Ask AI — retrieving…")
-                results = self.hybrid_search_fn(
-                    SHIP_COMPUTER_DB,
-                    self.question,
-                    top_k=int(ctx_opts.get("ask_top_k") or 12),
-                    embeddings_url=self.emb_url,
-                    filter_clause=filt,
+                from WarpCore.profile_log import (
+                    attach_profile_to_timing,
+                    end_session,
+                    format_profile_bits,
+                    span as profile_span,
+                    start_session,
                 )
-                retrieve_ms = int((time.perf_counter() - t_ret0) * 1000)
-                parts: List[str] = []
-                sources = []
-                for r in results or []:
-                    title = getattr(r, "title", None) or ""
-                    path = getattr(r, "path", None) or ""
-                    snip = (
-                        getattr(r, "content_snippet", None)
-                        or getattr(r, "snippet", None)
-                        or ""
-                    )
-                    sources.append({"title": title, "path": path})
-                    parts.append(f"### {title}\nPath: {path}\n{snip}")
-                ctx = "\n\n".join(parts) if parts else "(no matching documents)"
-                # ask_top_k is user-editable, so trim to what the chat window can
-                # actually hold rather than trusting the knobs.
-                from deep_dive import context_token_budget
 
-                budget = int(
-                    context_token_budget(
-                        int(opts.get("n_ctx") or 8192),
-                        max_out_tokens=int(opts.get("max_out_tokens") or 2048),
-                    )
-                    * float(ctx_opts.get("chars_per_token") or 2.2)
+                profile_session = start_session(
+                    mode="ask",
+                    question=self.question,
+                    filter_clause=filt or "",
+                    ctx=ctx_opts,
                 )
-                if len(ctx) > budget:
-                    ctx = ctx[:budget] + "\n\n[Context truncated]"
-                t_llm0 = time.perf_counter()
-                stream_fn = (
-                    getattr(self.llm, "ask_with_context_stream", None)
-                    if stream
-                    else None
-                )
-                from llm_client import ASK_SYSTEM_PROMPT
-
-                if stream and callable(stream_fn):
-                    self.status_msg.emit("Ask AI — streaming…")
-                    chunks: List[str] = []
-                    for tok in stream_fn(
-                        self.question,
-                        ctx,
-                        ASK_SYSTEM_PROMPT,
-                        history=[],
-                        on_timeout_continue=on_timeout,
-                    ):
-                        if not tok:
-                            continue
-                        chunks.append(tok)
-                        self.token_received.emit(tok)
-                    answer = "".join(chunks) or ""
-                else:
-                    answer = (
-                        self.llm.ask_with_context(
+                profile_summary = None
+                try:
+                    t0 = time.perf_counter()
+                    t_ret0 = time.perf_counter()
+                    self.status_msg.emit("Ask AI — retrieving…")
+                    with profile_span("retrieve"):
+                        results = self.hybrid_search_fn(
+                            SHIP_COMPUTER_DB,
                             self.question,
-                            ctx,
-                            ASK_SYSTEM_PROMPT,
-                            history=[],
-                            on_timeout_continue=on_timeout,
+                            top_k=int(ctx_opts.get("ask_top_k") or 12),
+                            embeddings_url=self.emb_url,
+                            filter_clause=filt,
                         )
-                        or ""
+                    retrieve_ms = int((time.perf_counter() - t_ret0) * 1000)
+                    t_pack0 = time.perf_counter()
+                    with profile_span("pack"):
+                        parts: List[str] = []
+                        sources = []
+                        for r in results or []:
+                            title = getattr(r, "title", None) or ""
+                            path = getattr(r, "path", None) or ""
+                            snip = (
+                                getattr(r, "content_snippet", None)
+                                or getattr(r, "snippet", None)
+                                or ""
+                            )
+                            sources.append({"title": title, "path": path})
+                            parts.append(f"### {title}\nPath: {path}\n{snip}")
+                        ctx = "\n\n".join(parts) if parts else "(no matching documents)"
+                        # ask_top_k is user-editable, so trim to what the chat window can
+                        # actually hold rather than trusting the knobs.
+                        from deep_dive import context_token_budget
+
+                        budget = int(
+                            context_token_budget(
+                                int(opts.get("n_ctx") or 8192),
+                                max_out_tokens=int(opts.get("max_out_tokens") or 2048),
+                            )
+                            * float(ctx_opts.get("chars_per_token") or 2.2)
+                        )
+                        if len(ctx) > budget:
+                            ctx = ctx[:budget] + "\n\n[Context truncated]"
+                    pack_ms = int((time.perf_counter() - t_pack0) * 1000)
+                    t_llm0 = time.perf_counter()
+                    ttft_ms = None
+                    stream_fn = (
+                        getattr(self.llm, "ask_with_context_stream", None)
+                        if stream
+                        else None
                     )
-                llm_ms = int((time.perf_counter() - t_llm0) * 1000)
-                total_ms = int((time.perf_counter() - t0) * 1000)
+                    from deep_dive import generation_speed_stats
+                    from llm_client import ASK_SYSTEM_PROMPT
+
+                    with profile_span(
+                        "llm", streamed=bool(stream and callable(stream_fn))
+                    ):
+                        if stream and callable(stream_fn):
+                            self.status_msg.emit("Ask AI — streaming…")
+                            chunks: List[str] = []
+                            for tok in stream_fn(
+                                self.question,
+                                ctx,
+                                ASK_SYSTEM_PROMPT,
+                                history=[],
+                                on_timeout_continue=on_timeout,
+                            ):
+                                if not tok:
+                                    continue
+                                if ttft_ms is None:
+                                    ttft_ms = int(
+                                        (time.perf_counter() - t_llm0) * 1000
+                                    )
+                                chunks.append(tok)
+                                self.token_received.emit(tok)
+                            answer = "".join(chunks) or ""
+                        else:
+                            answer = (
+                                self.llm.ask_with_context(
+                                    self.question,
+                                    ctx,
+                                    ASK_SYSTEM_PROMPT,
+                                    history=[],
+                                    on_timeout_continue=on_timeout,
+                                )
+                                or ""
+                            )
+                    llm_ms = int((time.perf_counter() - t_llm0) * 1000)
+                    total_ms = int((time.perf_counter() - t0) * 1000)
+                finally:
+                    profile_summary = end_session(profile_session)
+                try:
+                    cpt = float(ctx_opts.get("chars_per_token") or 2.2)
+                except (TypeError, ValueError):
+                    cpt = 2.2
+                gen = generation_speed_stats(
+                    answer or "",
+                    llm_ms,
+                    ttft_ms=ttft_ms,
+                    chars_per_token=cpt,
+                )
                 pack_summary = (
                     f"Ask AI: {len(sources)} hit(s) · {len(ctx):,} context chars"
                 )
+                if gen.get("gen_summary"):
+                    pack_summary = f"{pack_summary} · {gen['gen_summary']}"
+                profile_bits = format_profile_bits(profile_summary)
+                if profile_bits:
+                    pack_summary = f"{pack_summary} · {profile_bits}"
                 timing = {
                     "mode": "ask",
                     "total_ms": total_ms,
                     "retrieve_ms": retrieve_ms,
-                    "pack_ms": 0,
+                    "pack_ms": pack_ms,
                     "llm_ms": llm_ms,
+                    "ttft_ms": gen.get("ttft_ms"),
+                    "gen_ms": gen.get("gen_ms"),
+                    "out_tokens": gen.get("out_tokens"),
+                    "gen_tps": gen.get("gen_tps"),
+                    "platform": gen.get("platform"),
+                    "gen_summary": gen.get("gen_summary"),
                     "docs_used": len(sources),
                     "match_count": len(sources),
                     "response_length": len(answer or ""),
@@ -303,6 +355,7 @@ class _AskWorker(QThread):
                     "pack_summary": pack_summary,
                     "streamed": bool(stream and callable(stream_fn)),
                 }
+                timing = attach_profile_to_timing(timing, profile_summary)
                 if timing_on:
                     try:
                         from WarpCore.ask_timing_store import insert_timing
@@ -313,16 +366,26 @@ class _AskWorker(QThread):
                             response_length=len(answer or ""),
                             total_ms=total_ms,
                             retrieve_ms=retrieve_ms,
-                            pack_ms=0,
+                            pack_ms=pack_ms,
                             llm_ms=llm_ms,
                             docs_used=len(sources),
                             match_count=len(sources),
                             budget_used=len(ctx),
                             pack_summary=pack_summary,
                             provider=str(opts.get("ask_ai_provider") or ""),
-                            stage_timings=timing,
+                            out_tokens=int(gen.get("out_tokens") or 0),
+                            gen_tps=float(gen.get("gen_tps") or 0.0),
+                            gen_ms=int(gen.get("gen_ms") or 0) or None,
+                            ttft_ms=gen.get("ttft_ms"),
+                            platform=str(gen.get("platform") or ""),
+                            stage_timings=timing.get("stage_timings") or timing,
                             filter_info=filter_info,
-                            meta={"streamed": timing["streamed"]},
+                            meta={
+                                "streamed": timing["streamed"],
+                                "gen_mode": gen.get("gen_mode"),
+                                "platform": gen.get("platform"),
+                                "profile": timing.get("profile"),
+                            },
                             updated_by="ask_panel",
                             db_path=SHIP_COMPUTER_DB,
                         )
@@ -560,15 +623,28 @@ class AskAiPanel(QWidget):
                 try:
                     from deep_dive import packing_opts_for_llm, packing_opts_from_config
                     from WarpCore.config_defaults import merge_ctx_settings
-                    from WarpCore.settings_store import ensure_ctx_defaults_in_store
+                    from WarpCore.settings_store import (
+                        ensure_ctx_defaults_in_store,
+                        load_app_config,
+                    )
 
                     try:
                         ensure_ctx_defaults_in_store(SHIP_COMPUTER_DB)
                     except Exception:
                         pass
-                    cfg = self.get_config() or {}
+                    cfg = dict(self.get_config() or {})
+                    # Maintenance edits Spock_Console directly; Navigation Station
+                    # keeps an in-memory self.config. Always refresh ctx knobs from
+                    # the DB so profile_logging_enabled / timing_* take effect without
+                    # restarting the suite.
+                    try:
+                        fresh_ctx = (load_app_config(SHIP_COMPUTER_DB) or {}).get("ctx")
+                        if isinstance(fresh_ctx, dict):
+                            cfg["ctx"] = merge_ctx_settings(fresh_ctx)
+                    except Exception:
+                        if "ctx" not in cfg or not isinstance(cfg.get("ctx"), dict):
+                            cfg["ctx"] = merge_ctx_settings(None)
                     if "ctx" not in cfg or not isinstance(cfg.get("ctx"), dict):
-                        cfg = dict(cfg)
                         cfg["ctx"] = merge_ctx_settings(None)
                     try:
                         packing_opts = packing_opts_for_llm(cfg, self.get_llm())
@@ -716,6 +792,41 @@ class AskAiPanel(QWidget):
                 bits.append(f"pack {pack}")
             if llm is not None:
                 bits.append(f"llm {llm}")
+            gen_tps = timing.get("gen_tps")
+            if gen_tps is not None:
+                try:
+                    bits.append(f"~{float(gen_tps):.1f} tok/s")
+                except (TypeError, ValueError):
+                    pass
+            out_tok = timing.get("out_tokens")
+            if out_tok:
+                bits.append(f"{out_tok} tok out")
+            ttft = timing.get("ttft_ms")
+            if ttft is not None:
+                bits.append(f"ttft {ttft}")
+            plat = timing.get("platform")
+            if plat:
+                bits.append(str(plat))
+            profile = timing.get("profile")
+            if isinstance(profile, dict):
+                for key, label in (
+                    ("embed_ms", "embed"),
+                    ("vec_ms", "vec"),
+                    ("fts_ms", "fts"),
+                ):
+                    val = profile.get(key)
+                    if val is not None:
+                        try:
+                            bits.append(f"{label} {float(val):.0f}ms")
+                        except (TypeError, ValueError):
+                            pass
+                if profile.get("gpu_avg") is not None:
+                    try:
+                        bits.append(f"gpu~{float(profile['gpu_avg']):.0f}%")
+                    except (TypeError, ValueError):
+                        pass
+                elif profile.get("gputaskman") is False:
+                    bits.append("no-gputaskman")
             resp_len = timing.get("response_length")
             if resp_len is None:
                 resp_len = len(answer or "")

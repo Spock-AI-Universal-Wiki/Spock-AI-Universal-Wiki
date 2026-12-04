@@ -67,26 +67,29 @@ def deserialize_embedding(blob: Optional[bytes]) -> Optional[List[float]]:
 
 def get_query_embedding(text: str, url: Optional[str] = None) -> Optional[List[float]]:
     """Get embedding vector from llama-server"""
+    from WarpCore.profile_log import span as profile_span
+
     if url is None:
         url = EMBEDDINGS_URL
-    payload = json.dumps({"input": text}).encode()
-    req = urllib.request.Request(
-        url, data=payload, headers={"Content-Type": "application/json"}
-    )
-    try:
-        with urllib.request.urlopen(req, timeout=30) as resp:
-            data = json.loads(resp.read())
-    except Exception:
-        return None
+    with profile_span("embed_query", url=url or ""):
+        payload = json.dumps({"input": text}).encode()
+        req = urllib.request.Request(
+            url, data=payload, headers={"Content-Type": "application/json"}
+        )
+        try:
+            with urllib.request.urlopen(req, timeout=30) as resp:
+                data = json.loads(resp.read())
+        except Exception:
+            return None
 
-    try:
-        from spock_rag_adapter.embedding_utils import embedding_from_response
+        try:
+            from spock_rag_adapter.embedding_utils import embedding_from_response
 
-        return embedding_from_response(data)
-    except ValueError:
-        raise
-    except Exception:
-        return None
+            return embedding_from_response(data)
+        except ValueError:
+            raise
+        except Exception:
+            return None
 
 
 def make_snippet(
@@ -164,70 +167,97 @@ def vector_search(
     filter_clause: str = "",
 ) -> List[SearchResult]:
     """Search documents by embedding similarity"""
+    from WarpCore.profile_log import span as profile_span
+
     if embeddings_url is None:
         embeddings_url = EMBEDDINGS_URL
     query_vec = get_query_embedding(query, embeddings_url)
     if query_vec is None:
         return []
 
-    conn = _connect(db_path)
-    try:
-        # Try sqlite-vec first if available
-        if _SQLITE_VEC_AVAILABLE:
-            if not vec_table_exists(conn):
-                # Lazy-build on first search if embeddings already exist
-                rebuild_documents_vec(conn)
-            if vec_table_exists(conn):
-                ensure_documents_vec(conn)
-                try:
-                    from sqlite_vec import serialize_float32  # type: ignore
+    with profile_span("vector_search", sql_kind="vec") as sp:
+        conn = _connect(db_path)
+        try:
+            # Try sqlite-vec first if available
+            if _SQLITE_VEC_AVAILABLE:
+                if not vec_table_exists(conn):
+                    # Lazy-build on first search if embeddings already exist
+                    rebuild_documents_vec(conn)
+                if vec_table_exists(conn):
+                    ensure_documents_vec(conn)
+                    try:
+                        from sqlite_vec import serialize_float32  # type: ignore
 
-                    qser = serialize_float32(query_vec)
-                    overfetch = max(top_k * 10, 50) if filter_clause else top_k
-                    base_sql = (
-                        f"SELECT d.id, d.title, d.path, d.content_plain, t.distance "
-                        f"FROM (SELECT doc_id, distance FROM {_VEC_TABLE_NAME} "
-                        f"WHERE embedding MATCH ? ORDER BY distance ASC LIMIT ?) t "
-                        f"JOIN documents d ON d.id = t.doc_id"
-                    )
-                    params: List[Any] = [qser, overfetch]
-                    if filter_clause:
-                        base_sql += f" WHERE ({filter_clause})"
-                    base_sql += " ORDER BY t.distance ASC LIMIT ?"
-                    params.append(top_k)
-                    rows = conn.execute(base_sql, params).fetchall()
-                    results: List[SearchResult] = []
-                    for doc_id, title, path, content, dist in rows:
-                        # vec0 uses Euclidean (L2) distance on unit-normalized vectors;
-                        # cos_sim = 1 - d^2/2
-                        d = float(dist)
-                        sim = 1.0 - (d * d) / 2.0
-                        if sim < threshold:
-                            continue
-                        snippet = make_snippet(content or "", terms=extract_search_terms(query))
-                        results.append(SearchResult(int(doc_id), title or "", path or "", sim, snippet))
-                    results.sort(key=lambda r: r.score, reverse=True)
-                    return results
-                except Exception:
-                    pass
+                        qser = serialize_float32(query_vec)
+                        overfetch = max(top_k * 10, 50) if filter_clause else top_k
+                        base_sql = (
+                            f"SELECT d.id, d.title, d.path, d.content_plain, t.distance "
+                            f"FROM (SELECT doc_id, distance FROM {_VEC_TABLE_NAME} "
+                            f"WHERE embedding MATCH ? ORDER BY distance ASC LIMIT ?) t "
+                            f"JOIN documents d ON d.id = t.doc_id"
+                        )
+                        params: List[Any] = [qser, overfetch]
+                        if filter_clause:
+                            base_sql += f" WHERE ({filter_clause})"
+                        base_sql += " ORDER BY t.distance ASC LIMIT ?"
+                        params.append(top_k)
+                        rows = conn.execute(base_sql, params).fetchall()
+                        results: List[SearchResult] = []
+                        for doc_id, title, path, content, dist in rows:
+                            # vec0 uses Euclidean (L2) distance on unit-normalized vectors;
+                            # cos_sim = 1 - d^2/2
+                            d = float(dist)
+                            sim = 1.0 - (d * d) / 2.0
+                            if sim < threshold:
+                                continue
+                            snippet = make_snippet(
+                                content or "", terms=extract_search_terms(query)
+                            )
+                            results.append(
+                                SearchResult(
+                                    int(doc_id), title or "", path or "", sim, snippet
+                                )
+                            )
+                        results.sort(key=lambda r: r.score, reverse=True)
+                        sp.set_meta(
+                            sql_kind="vec",
+                            fallback=False,
+                            hit_count=len(results),
+                        )
+                        return results
+                    except Exception:
+                        pass
 
-        # Fallback to full scan
-        sql = "SELECT id, title, path, content_plain, embedding FROM documents WHERE embedding IS NOT NULL"
-        if filter_clause:
-            sql += f" AND ({filter_clause})"
-        rows = conn.execute(sql).fetchall()
-        results = []
-        for doc_id, title, path, content, blob in rows:
-            doc_vec = deserialize_embedding(blob)
-            if doc_vec and len(doc_vec) == len(query_vec):
-                sim = cosine_similarity(query_vec, doc_vec)
-                if sim >= threshold:
-                    snippet = make_snippet(content or "", terms=extract_search_terms(query))
-                    results.append(SearchResult(doc_id, title, path, sim, snippet))
-        results.sort(key=lambda r: r.score, reverse=True)
-        return results[:top_k]
-    finally:
-        conn.close()
+            # Fallback to full scan
+            sql = (
+                "SELECT id, title, path, content_plain, embedding FROM documents "
+                "WHERE embedding IS NOT NULL"
+            )
+            if filter_clause:
+                sql += f" AND ({filter_clause})"
+            rows = conn.execute(sql).fetchall()
+            results = []
+            for doc_id, title, path, content, blob in rows:
+                doc_vec = deserialize_embedding(blob)
+                if doc_vec and len(doc_vec) == len(query_vec):
+                    sim = cosine_similarity(query_vec, doc_vec)
+                    if sim >= threshold:
+                        snippet = make_snippet(
+                            content or "", terms=extract_search_terms(query)
+                        )
+                        results.append(
+                            SearchResult(doc_id, title, path, sim, snippet)
+                        )
+            results.sort(key=lambda r: r.score, reverse=True)
+            out = results[:top_k]
+            sp.set_meta(
+                sql_kind="vec",
+                fallback="cosine",
+                hit_count=len(out),
+            )
+            return out
+        finally:
+            conn.close()
 
 
 _FTS_STOPWORDS = frozenset(
@@ -335,32 +365,41 @@ def fts_search(
     db_path: str, query: str, top_k: int = 10, filter_clause: str = ""
 ) -> List[SearchResult]:
     """FTS5 keyword search (sanitized for natural-language questions)."""
-    match_q = sanitize_fts_query(query)
-    if not match_q:
-        return []
-    conn = _connect(db_path)
-    try:
-        rows = conn.execute(
-            "SELECT rowid, rank FROM docs_fts WHERE docs_fts MATCH ? ORDER BY rank LIMIT ?",
-            (match_q, top_k),
-        ).fetchall()
-    except sqlite3.OperationalError:
-        conn.close()
-        return []
+    from WarpCore.profile_log import span as profile_span
 
-    results = []
-    for rowid, rank in rows:
-        doc_sql = "SELECT id, title, path, content_plain FROM documents WHERE id = ?"
-        params: List = [rowid]
-        if filter_clause:
-            doc_sql += f" AND ({filter_clause})"
-        doc = conn.execute(doc_sql, params).fetchone()
-        if doc:
-            content = doc[3] or ""
-            snippet = make_snippet(content, terms=extract_search_terms(query))
-            results.append(SearchResult(doc[0], doc[1], doc[2], abs(rank), snippet))
-    conn.close()
-    return results
+    with profile_span("fts_search", sql_kind="fts") as sp:
+        match_q = sanitize_fts_query(query)
+        if not match_q:
+            sp.set_meta(hit_count=0, error="empty_query")
+            return []
+        conn = _connect(db_path)
+        try:
+            rows = conn.execute(
+                "SELECT rowid, rank FROM docs_fts WHERE docs_fts MATCH ? "
+                "ORDER BY rank LIMIT ?",
+                (match_q, top_k),
+            ).fetchall()
+        except sqlite3.OperationalError:
+            conn.close()
+            sp.set_meta(hit_count=0, error="fts_unavailable")
+            return []
+
+        results = []
+        for rowid, rank in rows:
+            doc_sql = "SELECT id, title, path, content_plain FROM documents WHERE id = ?"
+            params: List = [rowid]
+            if filter_clause:
+                doc_sql += f" AND ({filter_clause})"
+            doc = conn.execute(doc_sql, params).fetchone()
+            if doc:
+                content = doc[3] or ""
+                snippet = make_snippet(content, terms=extract_search_terms(query))
+                results.append(
+                    SearchResult(doc[0], doc[1], doc[2], abs(rank), snippet)
+                )
+        conn.close()
+        sp.set_meta(sql_kind="fts", hit_count=len(results))
+        return results
 
 
 def like_search(
@@ -413,33 +452,53 @@ def hybrid_search(
     filter_clause: str = "",
 ) -> List[SearchResult]:
     """Combine vector and FTS5 search results (LIKE fallback if both empty)."""
+    from WarpCore.profile_log import span as profile_span
+
     if embeddings_url is None:
         embeddings_url = EMBEDDINGS_URL
-    vec_results = vector_search(
-        db_path, query, top_k=top_k, embeddings_url=embeddings_url, filter_clause=filter_clause
-    )
-    fts_results = fts_search(db_path, query, top_k=top_k, filter_clause=filter_clause)
+    with profile_span("hybrid_search") as sp:
+        vec_results = vector_search(
+            db_path,
+            query,
+            top_k=top_k,
+            embeddings_url=embeddings_url,
+            filter_clause=filter_clause,
+        )
+        fts_results = fts_search(
+            db_path, query, top_k=top_k, filter_clause=filter_clause
+        )
 
-    seen_ids = set()
-    merged = []
+        seen_ids = set()
+        merged = []
 
-    for r in vec_results:
-        if r.doc_id not in seen_ids:
-            seen_ids.add(r.doc_id)
-            merged.append(r)
-
-    for r in fts_results:
-        if r.doc_id not in seen_ids:
-            seen_ids.add(r.doc_id)
-            merged.append(r)
-
-    if not merged:
-        for r in like_search(db_path, query, top_k=top_k, filter_clause=filter_clause):
+        for r in vec_results:
             if r.doc_id not in seen_ids:
                 seen_ids.add(r.doc_id)
                 merged.append(r)
 
-    return merged[:top_k]
+        for r in fts_results:
+            if r.doc_id not in seen_ids:
+                seen_ids.add(r.doc_id)
+                merged.append(r)
+
+        used_like = False
+        if not merged:
+            for r in like_search(
+                db_path, query, top_k=top_k, filter_clause=filter_clause
+            ):
+                if r.doc_id not in seen_ids:
+                    seen_ids.add(r.doc_id)
+                    merged.append(r)
+            used_like = bool(merged)
+
+        out = merged[:top_k]
+        sp.set_meta(
+            hit_count=len(out),
+            vec_hits=len(vec_results),
+            fts_hits=len(fts_results),
+            like_fallback=used_like,
+        )
+        return out
 
 
 def has_embeddings(db_path: str) -> bool:

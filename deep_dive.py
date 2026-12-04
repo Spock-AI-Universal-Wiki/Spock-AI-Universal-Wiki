@@ -9,6 +9,7 @@ from __future__ import annotations
 
 import json
 import os
+import platform
 import re
 import sqlite3
 import urllib.error
@@ -30,6 +31,84 @@ FORCED_SCORE = 1000.0
 # Conservative chars/token for code-heavy prompts (llama exceed-context errors).
 # Dense source often tokenizes closer to ~2.0–2.3 chars/token than 3.0.
 CHARS_PER_TOKEN = 2.2
+
+
+def host_platform_label() -> str:
+    """Short OS label for Win vs Linux timing comparisons."""
+    sys_name = (platform.system() or "").strip().lower()
+    if sys_name.startswith("win"):
+        return "windows"
+    if sys_name.startswith("linux"):
+        return "linux"
+    if sys_name == "darwin":
+        return "macos"
+    return sys_name or "unknown"
+
+
+def estimate_token_count(text: str, chars_per_token: float = CHARS_PER_TOKEN) -> int:
+    """Rough completion-token estimate from character length."""
+    n = len(text or "")
+    if n <= 0:
+        return 0
+    cpt = float(chars_per_token) if chars_per_token and chars_per_token > 0 else CHARS_PER_TOKEN
+    return max(1, int(round(n / cpt)))
+
+
+def generation_speed_stats(
+    answer: str,
+    llm_ms: int,
+    *,
+    ttft_ms: Optional[int] = None,
+    chars_per_token: float = CHARS_PER_TOKEN,
+) -> Dict[str, Any]:
+    """Estimate generation tok/s for Ask AI / Deep Dive OS comparisons.
+
+    When ``ttft_ms`` (time to first token) is available from streaming, prompt
+    eval is excluded from the generation window. Otherwise wall-clock ``llm_ms``
+    is used (includes prompt processing — still useful for same-prompt OS A/B).
+    """
+    out_chars = len(answer or "")
+    out_tokens = estimate_token_count(answer or "", chars_per_token)
+    plat = host_platform_label()
+    llm_ms_i = max(0, int(llm_ms or 0))
+    ttft_i = None
+    if ttft_ms is not None:
+        try:
+            ttft_i = max(0, int(ttft_ms))
+        except (TypeError, ValueError):
+            ttft_i = None
+
+    gen_ms = llm_ms_i
+    mode = "wall"
+    if ttft_i is not None and llm_ms_i > ttft_i:
+        gen_ms = max(1, llm_ms_i - ttft_i)
+        mode = "post-ttft"
+
+    gen_tps = 0.0
+    if out_tokens > 0 and gen_ms > 0:
+        gen_tps = out_tokens / (gen_ms / 1000.0)
+
+    prompt_ms = ttft_i if (ttft_i is not None and mode == "post-ttft") else None
+    parts = [f"gen ~{gen_tps:.1f} tok/s"]
+    if out_tokens:
+        parts.append(f"{out_tokens:,} tok")
+    parts.append(f"{gen_ms} ms gen")
+    if prompt_ms is not None:
+        parts.append(f"ttft {prompt_ms} ms")
+    parts.append(plat)
+    return {
+        "out_chars": out_chars,
+        "out_tokens": out_tokens,
+        "gen_tps": round(gen_tps, 2),
+        "gen_ms": gen_ms,
+        "ttft_ms": ttft_i,
+        "prompt_ms": prompt_ms,
+        "gen_mode": mode,
+        "platform": plat,
+        "gen_summary": " · ".join(parts),
+    }
+
+
 _CLOUD_PROVIDERS = (
     "openai-compatible",
     "openai",
@@ -1207,6 +1286,29 @@ def run_http_deep_dive(
         merge_ctx_settings = None  # type: ignore
     ctx_opts = merge_ctx_settings(ctx) if callable(merge_ctx_settings) else dict(ctx or {})
 
+    profile_session = None
+    profile_summary = None
+    try:
+        from WarpCore.profile_log import (
+            attach_profile_to_timing,
+            end_session,
+            format_profile_bits,
+            span as profile_span,
+            start_session,
+        )
+
+        profile_session = start_session(
+            mode="deep_dive",
+            question=question,
+            filter_clause=filter_clause or "",
+            ctx=ctx_opts,
+        )
+    except Exception:
+        attach_profile_to_timing = None  # type: ignore
+        end_session = None  # type: ignore
+        format_profile_bits = None  # type: ignore
+        profile_span = None  # type: ignore
+
     t0 = time.perf_counter()
     # Empty filter → entire corpus (SQL tautology for inventory / retrieve).
     clause = (filter_clause or "").strip() or "1=1"
@@ -1255,6 +1357,11 @@ def run_http_deep_dive(
                 )
             except Exception:
                 pass
+        if callable(end_session):
+            try:
+                end_session(profile_session)
+            except Exception:
+                pass
         return {
             "answer": "Deep Dive could not run — no documents match the active filter.",
             "sources": [],
@@ -1276,19 +1383,35 @@ def run_http_deep_dive(
     budget_floor = int(ctx_opts.get("deep_budget_floor") or 8_000)
 
     t_ret0 = time.perf_counter()
-    inventory = build_inventory(db_path, clause, limit=inv_limit)
-    results, requested, forced_paths, unresolved = deep_dive_retrieve(
-        db_path,
-        question,
-        clause,
-        hybrid_search_fn=hybrid_search_fn,
-        embeddings_url=embeddings_url,
-        top_k=top_k,
-        excerpt_chars=excerpt_chars,
-        fill_budget=True,
-        fill_top_k=fill_top_k,
-        forced_excerpt_chars=forced_excerpt,
-    )
+    if callable(profile_span):
+        with profile_span("retrieve"):
+            inventory = build_inventory(db_path, clause, limit=inv_limit)
+            results, requested, forced_paths, unresolved = deep_dive_retrieve(
+                db_path,
+                question,
+                clause,
+                hybrid_search_fn=hybrid_search_fn,
+                embeddings_url=embeddings_url,
+                top_k=top_k,
+                excerpt_chars=excerpt_chars,
+                fill_budget=True,
+                fill_top_k=fill_top_k,
+                forced_excerpt_chars=forced_excerpt,
+            )
+    else:
+        inventory = build_inventory(db_path, clause, limit=inv_limit)
+        results, requested, forced_paths, unresolved = deep_dive_retrieve(
+            db_path,
+            question,
+            clause,
+            hybrid_search_fn=hybrid_search_fn,
+            embeddings_url=embeddings_url,
+            top_k=top_k,
+            excerpt_chars=excerpt_chars,
+            fill_budget=True,
+            fill_top_k=fill_top_k,
+            forced_excerpt_chars=forced_excerpt,
+        )
     retrieve_ms = int((time.perf_counter() - t_ret0) * 1000)
 
     history = sanitize_deep_dive_history(history)
@@ -1299,21 +1422,38 @@ def run_http_deep_dive(
     measure: Optional[Callable[[str], int]] = None
     unit = "chars"
     hist_tokens = 256
+    tokenize_meta: Dict[str, Any] = {}
     if use_llama_tokenize(ask_ai_provider) and chat_url:
-        if llama_token_count("ok", chat_url) is not None:
-            cache: Dict[str, int] = {}
+        try:
+            from WarpCore.local_tokenize import make_pack_token_measure
 
-            def _count(text: str) -> int:
-                hit = cache.get(text)
-                if hit is not None:
-                    return hit
-                n = llama_token_count(text, chat_url)
-                if n is None:
-                    n = max(1, int(len(text) / chars_per_token))
-                cache[text] = n
-                return n
+            measure, tokenize_meta = make_pack_token_measure(
+                chat_url=chat_url,
+                chars_per_token=chars_per_token,
+                http_token_count=llama_token_count,
+            )
+        except Exception:
+            measure, tokenize_meta = None, {}
+            if llama_token_count("ok", chat_url) is not None:
+                cache: Dict[str, int] = {}
 
-            measure = _count
+                def _count(text: str) -> int:
+                    hit = cache.get(text)
+                    if hit is not None:
+                        return hit
+                    n = llama_token_count(text, chat_url)
+                    if n is None:
+                        n = max(1, int(len(text) / chars_per_token))
+                    cache[text] = int(n)
+                    return cache[text]
+
+                measure = _count
+                tokenize_meta = {
+                    "backend": "llama-server-/tokenize",
+                    "local": False,
+                }
+
+        if measure is not None:
             unit = "tokens"
             hist_tokens = max(256, measure_history_tokens(history, measure))
             budget = context_token_budget(
@@ -1357,50 +1497,82 @@ def run_http_deep_dive(
     )
 
     t_pack0 = time.perf_counter()
-    context, used, pack_stats = pack_deep_dive_context(
-        inventory,
-        results,
-        filter_clause=clause,
-        match_count=match_count or max(len(inventory), len(results)),
-        budget=budget,
-        requested=requested,
-        forced_paths=forced_paths,
-        unresolved=unresolved,
-        measure=measure,
-        unit=unit,
-    )
+    if callable(profile_span):
+        with profile_span("pack"):
+            context, used, pack_stats = pack_deep_dive_context(
+                inventory,
+                results,
+                filter_clause=clause,
+                match_count=match_count or max(len(inventory), len(results)),
+                budget=budget,
+                requested=requested,
+                forced_paths=forced_paths,
+                unresolved=unresolved,
+                measure=measure,
+                unit=unit,
+            )
+    else:
+        context, used, pack_stats = pack_deep_dive_context(
+            inventory,
+            results,
+            filter_clause=clause,
+            match_count=match_count or max(len(inventory), len(results)),
+            budget=budget,
+            requested=requested,
+            forced_paths=forced_paths,
+            unresolved=unresolved,
+            measure=measure,
+            unit=unit,
+        )
     pack_ms = int((time.perf_counter() - t_pack0) * 1000)
 
     t_llm0 = time.perf_counter()
+    ttft_ms: Optional[int] = None
     stream_fn = getattr(llm, "ask_with_context_stream", None) if stream else None
-    if stream and callable(stream_fn):
-        chunks: List[str] = []
-        for tok in stream_fn(
-            question,
-            context,
-            DEEP_DIVE_SYSTEM_PROMPT,
-            history=history,
-            on_timeout_continue=on_timeout_continue,
-        ):
-            if not tok:
-                continue
-            chunks.append(tok)
-            if on_token is not None:
-                try:
-                    on_token(tok)
-                except Exception:
-                    pass
-        answer = "".join(chunks)
-    else:
-        answer = llm.ask_with_context(
+
+    def _run_llm() -> str:
+        nonlocal ttft_ms
+        if stream and callable(stream_fn):
+            chunks: List[str] = []
+            for tok in stream_fn(
+                question,
+                context,
+                DEEP_DIVE_SYSTEM_PROMPT,
+                history=history,
+                on_timeout_continue=on_timeout_continue,
+            ):
+                if not tok:
+                    continue
+                if ttft_ms is None:
+                    ttft_ms = int((time.perf_counter() - t_llm0) * 1000)
+                chunks.append(tok)
+                if on_token is not None:
+                    try:
+                        on_token(tok)
+                    except Exception:
+                        pass
+            return "".join(chunks)
+        return llm.ask_with_context(
             question,
             context,
             DEEP_DIVE_SYSTEM_PROMPT,
             history=history,
             on_timeout_continue=on_timeout_continue,
         )
+
+    if callable(profile_span):
+        with profile_span("llm", streamed=bool(stream and callable(stream_fn))):
+            answer = _run_llm()
+    else:
+        answer = _run_llm()
     llm_ms = int((time.perf_counter() - t_llm0) * 1000)
     total_ms = int((time.perf_counter() - t0) * 1000)
+    gen = generation_speed_stats(
+        answer or "",
+        llm_ms,
+        ttft_ms=ttft_ms,
+        chars_per_token=chars_per_token,
+    )
 
     sources: List[Dict[str, Any]] = []
     for r in used:
@@ -1417,7 +1589,41 @@ def run_http_deep_dive(
             }
         )
     answer_text = answer or ""
+    if callable(end_session):
+        try:
+            profile_summary = end_session(profile_session)
+        except Exception:
+            profile_summary = None
     pack_summary = pack_stats.summary_line()
+    if gen.get("gen_summary"):
+        pack_summary = f"{pack_summary} · {gen['gen_summary']}"
+    if tokenize_meta.get("backend"):
+        loc = "local" if tokenize_meta.get("local") else "http"
+        pack_summary = (
+            f"{pack_summary} · tokenize {loc}:{tokenize_meta.get('backend')}"
+        )
+    if profile_summary and callable(format_profile_bits):
+        bits = format_profile_bits(profile_summary)
+        if bits:
+            pack_summary = f"{pack_summary} · {bits}"
+    stage_timings: Dict[str, Any] = {
+        "retrieve_ms": retrieve_ms,
+        "pack_ms": pack_ms,
+        "llm_ms": llm_ms,
+        "ttft_ms": gen.get("ttft_ms"),
+        "gen_ms": gen.get("gen_ms"),
+        "gen_tps": gen.get("gen_tps"),
+        "out_tokens": gen.get("out_tokens"),
+        "total_ms": total_ms,
+    }
+    meta: Dict[str, Any] = {
+        "summary": pack_summary,
+        "unit": unit,
+        "streamed": bool(stream and callable(stream_fn)),
+        "gen_mode": gen.get("gen_mode"),
+        "platform": gen.get("platform"),
+        "tokenize": dict(tokenize_meta) if tokenize_meta else {},
+    }
     stats = {
         "mode": "deep_dive",
         "summary": pack_summary,
@@ -1438,9 +1644,23 @@ def run_http_deep_dive(
         "retrieve_ms": retrieve_ms,
         "pack_ms": pack_ms,
         "llm_ms": llm_ms,
+        "ttft_ms": gen.get("ttft_ms"),
+        "gen_ms": gen.get("gen_ms"),
+        "out_tokens": gen.get("out_tokens"),
+        "gen_tps": gen.get("gen_tps"),
+        "platform": gen.get("platform"),
+        "gen_summary": gen.get("gen_summary"),
         "response_length": len(answer_text),
         "streamed": bool(stream and callable(stream_fn)),
     }
+    if profile_summary and callable(attach_profile_to_timing):
+        enriched = attach_profile_to_timing(
+            {"stage_timings": stage_timings, "pack_ms": pack_ms},
+            profile_summary,
+        )
+        stage_timings = dict(enriched.get("stage_timings") or stage_timings)
+        stats["profile"] = enriched.get("profile")
+        meta["profile"] = enriched.get("profile")
     if record_timing and ctx_opts.get("timing_enabled", True):
         try:
             from WarpCore.ask_timing_store import insert_timing
@@ -1465,18 +1685,14 @@ def run_http_deep_dive(
                 max_out=int(max_out_tokens or 0),
                 pack_summary=pack_summary,
                 provider=str(ask_ai_provider or ""),
-                stage_timings={
-                    "retrieve_ms": retrieve_ms,
-                    "pack_ms": pack_ms,
-                    "llm_ms": llm_ms,
-                    "total_ms": total_ms,
-                },
+                out_tokens=int(gen.get("out_tokens") or 0),
+                gen_tps=float(gen.get("gen_tps") or 0.0),
+                gen_ms=int(gen.get("gen_ms") or 0) or None,
+                ttft_ms=gen.get("ttft_ms"),
+                platform=str(gen.get("platform") or ""),
+                stage_timings=stage_timings,
                 filter_info={"filter_clause": filter_clause or ""},
-                meta={
-                    "summary": pack_summary,
-                    "unit": unit,
-                    "streamed": stats["streamed"],
-                },
+                meta=meta,
                 updated_by="deep_dive",
                 db_path=db_path,
             )

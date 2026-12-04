@@ -6,9 +6,9 @@ Companion to [gemma4-developer-agent-paper-writeup.md](gemma4-developer-agent-pa
 
 | Artifact | URL |
 |----------|-----|
-| Repo | https://github.com/Spock-AI-Universal-Wiki/Spock-AI-Universal-Wiki |
-| Docs | https://spock-ai-universal-wiki.github.io/Spock-AI-Universal-Wiki/ |
-| Gallery | https://spock-ai-universal-wiki.github.io/Spock-AI-Universal-Wiki/gallery/ |
+| Repo | [github.com/Spock-AI-Universal-Wiki/Spock-AI-Universal-Wiki](https://github.com/Spock-AI-Universal-Wiki/Spock-AI-Universal-Wiki) |
+| Docs | [spock-ai-universal-wiki.github.io/Spock-AI-Universal-Wiki](https://spock-ai-universal-wiki.github.io/Spock-AI-Universal-Wiki/) |
+| Gallery | […/gallery/](https://spock-ai-universal-wiki.github.io/Spock-AI-Universal-Wiki/gallery/) |
 
 ## Gallery citations (file names under `gallery/docs/images/`)
 

@@ -98,7 +98,7 @@ def cmd_acquire(
     """
     root = _root(root)
     reasons: List[str] = []
-    token = resolve_hf_token(hf_token)
+    token = resolve_hf_token(hf_token, root=root)
 
     _log(cb, "Resolving llmfit (optional)...")
     if llmfit_bridge.available():
@@ -140,7 +140,18 @@ def cmd_acquire(
     embed_path = ""
     chat_path = ""
     if download_models:
-        if not token:
+        if token:
+            if token.startswith("hf_"):
+                _log(cb, "HF token found (env / .HF_TOKEN / ship_computer.db)")
+            else:
+                _log(
+                    cb,
+                    "HF token value found but it does not look valid "
+                    "(expected prefix 'hf_'); Hub downloads will be anonymous. "
+                    "Re-set hf.token in Maintenance → Settings, or use Test HF Token.",
+                )
+                token = None
+        else:
             _log(
                 cb,
                 "No HF token — anonymous download (public GGUFs only; "
@@ -460,7 +471,7 @@ def cmd_up(
         and (chat_info.get("probe") or {}).get("reachable")
     )
     ui = check_ui_ready(root)
-    token = resolve_hf_token()
+    token = resolve_hf_token(root=root)
     reasons: List[str] = []
     if not servers_ready:
         reasons.append("SERVERS_NOT_READY")
@@ -595,7 +606,7 @@ def cmd_status(
     root = _root(root)
     probes = probe_embed_chat(embed_port=embed_port, chat_port=chat_port)
     ui = check_ui_ready(root)
-    token = resolve_hf_token()
+    token = resolve_hf_token(root=root)
     reasons: List[str] = []
     if not probes["servers_ready"]:
         reasons.append("SERVERS_NOT_READY")

@@ -278,6 +278,9 @@ DEFAULT_CTX_SETTINGS: Dict[str, Any] = {
     "stream_response": False,
     "timing_enabled": True,
     "timing_retain_days": 30,
+    # Opt-in query-path profile logging (JSONL + optional gputaskman anchors).
+    "profile_logging_enabled": False,
+    "profile_sample_interval_ms": 100,
 }
 
 
@@ -289,7 +292,11 @@ def merge_ctx_settings(raw: Optional[Dict[str, Any]] = None) -> Dict[str, Any]:
     for key, value in raw.items():
         if key not in out or value is None:
             continue
-        if key in ("stream_response", "timing_enabled"):
+        if key in (
+            "stream_response",
+            "timing_enabled",
+            "profile_logging_enabled",
+        ):
             if isinstance(value, str):
                 out[key] = value.strip().lower() in ("1", "true", "yes", "on")
             else:
@@ -309,6 +316,8 @@ def merge_ctx_settings(raw: Optional[Dict[str, Any]] = None) -> Dict[str, Any]:
             # Ask packs whole snippets with no budget of its own; keep a hand-set
             # value from overflowing the chat context window.
             out[key] = max(1, min(50, int(out[key])))
+        if key == "profile_sample_interval_ms":
+            out[key] = max(20, min(2000, int(out[key])))
     return out
 
 

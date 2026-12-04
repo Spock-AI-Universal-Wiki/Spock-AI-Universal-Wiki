@@ -770,3 +770,85 @@ def get_hf_token(db_path: str) -> Optional[str]:
         return token
     keyed = _secrets.get("hf.token").strip()
     return keyed or None
+
+
+def verify_hf_token(
+    token: Optional[str] = None,
+    *,
+    db_path: Optional[str] = None,
+) -> Dict[str, Any]:
+    """Validate a Hugging Face token via Hub ``whoami``.
+
+    Returns ``{ok, message, user, token_present, looks_like_hf}``.
+    Does not echo the token value.
+    """
+    tok = (token or "").strip()
+    if not tok and db_path:
+        tok = (get_hf_token(db_path) or "").strip()
+    if not tok:
+        return {
+            "ok": False,
+            "token_present": False,
+            "looks_like_hf": False,
+            "user": "",
+            "message": (
+                "No HF token stored. Set hf.token in Settings "
+                "(paste a token from https://huggingface.co/settings/tokens)."
+            ),
+        }
+    looks = tok.startswith("hf_")
+    if _secrets.is_placeholder(tok):
+        return {
+            "ok": False,
+            "token_present": False,
+            "looks_like_hf": False,
+            "user": "",
+            "message": "hf.token is a keyring placeholder with no secret value.",
+        }
+    if not looks:
+        return {
+            "ok": False,
+            "token_present": True,
+            "looks_like_hf": False,
+            "user": "",
+            "message": (
+                f"Stored value does not look like a Hugging Face token "
+                f"(len={len(tok)}, expected prefix 'hf_'). "
+                "Create/copy a token at https://huggingface.co/settings/tokens "
+                "and Set Value on hf.token."
+            ),
+        }
+    try:
+        from huggingface_hub import HfApi
+    except ImportError:
+        return {
+            "ok": False,
+            "token_present": True,
+            "looks_like_hf": True,
+            "user": "",
+            "message": "huggingface_hub is not installed in this Python environment.",
+        }
+    try:
+        info = HfApi().whoami(token=tok)
+    except Exception as e:
+        err = str(e).strip() or type(e).__name__
+        return {
+            "ok": False,
+            "token_present": True,
+            "looks_like_hf": True,
+            "user": "",
+            "message": f"Hugging Face rejected the token: {err}",
+        }
+    user = str(
+        (info or {}).get("name")
+        or (info or {}).get("fullname")
+        or (info or {}).get("email")
+        or ""
+    ).strip()
+    return {
+        "ok": True,
+        "token_present": True,
+        "looks_like_hf": True,
+        "user": user,
+        "message": f"HF token OK — authenticated as {user or '(unknown user)'}.",
+    }
